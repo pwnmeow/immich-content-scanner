@@ -1,0 +1,21 @@
+# Virtual environment
+venv/
+
+# Progress/data files
+nsfw_progress.json
+nsfw_scan_progress.json
+*.json
+
+# Claude Code
+.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# OS
+.DS_Store
+Thumbs.db
