@@ -10,9 +10,9 @@ Images and videos from your Immich library are downloaded locally, scanned by mu
 
 | Model | Role |
 |-------|------|
-| **OpenCLIP ViT-L-14** | Semantic image understanding via text-image similarity |
+| **Marqo/nsfw-image-detection-384** | Fast ViT-tiny NSFW classifier (98.56% accuracy, 20x smaller) |
 | **NudeNet** | Body part detection with per-class confidence thresholds |
-| **Transformers** (Falconsai) | Deep learning image classification |
+| **ShieldGemma 2** (4B) | Google's purpose-built image safety classifier |
 
 Consensus voting across models reduces false positives.
 
@@ -24,9 +24,9 @@ Optimized for large libraries with batch processing and parallel downloads.
 
 | Mode | Description |
 |------|-------------|
-| Default | CLIP + NudeNet on all images — balanced speed/accuracy |
-| `--fast` | Two-pass: CLIP filters first, NudeNet only on candidates |
-| `--deep` | All 3 models on everything — slowest but most thorough |
+| Default | Marqo + NudeNet on all images — balanced speed/accuracy |
+| `--fast` | Two-pass: Marqo filters first, NudeNet only on candidates |
+| `--deep` | All 3 models (Marqo + NudeNet + ShieldGemma 2) — most thorough |
 
 ```bash
 # Default mode

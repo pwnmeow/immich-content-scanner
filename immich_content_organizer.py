@@ -5,9 +5,9 @@ Uses multiple local AI models for high-accuracy sensitive content detection.
 All processing is done locally on your GPU - no data sent externally.
 
 Detection Layers:
-1. NudeNet - Body part detection
-2. CLIP - Semantic image understanding
-3. Transformers Classifier - Deep learning classification
+1. NudeNet - Body part detection and localization
+2. Marqo/nsfw-image-detection-384 - Fast ViT-tiny classifier (98.56% accuracy)
+3. ShieldGemma 2 (4B) - Google's purpose-built safety classifier
 
 Consensus voting ensures high accuracy with minimal false positives.
 """
@@ -66,8 +66,8 @@ class NudeNetDetector:
     NSFW_LABELS = {
         'FEMALE_BREAST_EXPOSED': 1.0,
         'FEMALE_GENITALIA_EXPOSED': 1.0,
-        'MALE_GENITALIA_EXPOSED': 1.0,
-        'BUTTOCKS_EXPOSED': 0.8,
+        'MALE_GENITALIA_EXPOSED': 0.8,   # Slightly lower - prone to FP (fingers etc)
+        'BUTTOCKS_EXPOSED': 1.0,
         'ANUS_EXPOSED': 1.0,
         'FEMALE_BREAST_COVERED': 0.3,
         'BELLY_EXPOSED': 0.1,
@@ -90,7 +90,7 @@ class NudeNetDetector:
                 conf = det.get('score', 0)
                 weight = self.NSFW_LABELS.get(label, 0)
 
-                if weight > 0 and conf > 0.4:
+                if weight > 0 and conf > 0.35:
                     weighted_score = conf * weight
                     max_score = max(max_score, weighted_score)
                     detected_parts.append({
@@ -99,9 +99,9 @@ class NudeNetDetector:
                         'weighted': weighted_score
                     })
 
-            if max_score >= 0.6:
+            if max_score >= 0.50:
                 result = DetectionResult.NSFW
-            elif max_score >= 0.3:
+            elif max_score >= 0.30:
                 result = DetectionResult.UNCERTAIN
             else:
                 result = DetectionResult.SAFE
@@ -116,124 +116,109 @@ class NudeNetDetector:
             return ModelResult("NudeNet", DetectionResult.UNCERTAIN, 0.0, {'error': str(e)})
 
 
-class CLIPDetector:
-    """Layer 2: CLIP for semantic understanding using OpenCLIP."""
-
-    NSFW_PROMPTS = [
-        "a photo containing nudity",
-        "an explicit or sexual image",
-        "a photo of a naked person",
-        "pornographic content",
-        "intimate or erotic photo",
-    ]
-
-    SAFE_PROMPTS = [
-        "a normal family photo",
-        "a landscape or nature photo",
-        "a photo of people wearing clothes",
-        "a professional photograph",
-        "a casual everyday photo",
-    ]
+class MarqoDetector:
+    """Layer 2: Marqo NSFW detector - fast ViT-tiny classifier (98.56% accuracy)."""
 
     def __init__(self):
-        print("  Loading OpenCLIP (ViT-L-14)...")
-        import open_clip
+        print("  Loading Marqo NSFW detector (ViT-tiny-384)...")
+        import timm
 
-        self.model, _, self.preprocess = open_clip.create_model_and_transforms(
-            'ViT-L-14', pretrained='openai', device=DEVICE
+        self.model = timm.create_model(
+            "hf_hub:Marqo/nsfw-image-detection-384", pretrained=True
         )
-        self.tokenizer = open_clip.get_tokenizer('ViT-L-14')
+        self.model = self.model.eval().to(DEVICE)
 
-        # Pre-encode text prompts
-        nsfw_text = self.tokenizer(self.NSFW_PROMPTS).to(DEVICE)
-        safe_text = self.tokenizer(self.SAFE_PROMPTS).to(DEVICE)
+        data_config = timm.data.resolve_model_data_config(self.model)
+        self.transform = timm.data.create_transform(**data_config, is_training=False)
+        self.labels = self.model.pretrained_cfg.get("label_names", ["nsfw", "normal"])
 
-        with torch.no_grad():
-            self.nsfw_features = self.model.encode_text(nsfw_text)
-            self.safe_features = self.model.encode_text(safe_text)
-            self.nsfw_features /= self.nsfw_features.norm(dim=-1, keepdim=True)
-            self.safe_features /= self.safe_features.norm(dim=-1, keepdim=True)
+        # Find NSFW class index
+        self.nsfw_idx = 0
+        for i, name in enumerate(self.labels):
+            if name.lower() == "nsfw":
+                self.nsfw_idx = i
+                break
 
     def detect(self, image_path: str) -> ModelResult:
         try:
             from PIL import Image
 
-            image = self.preprocess(Image.open(image_path).convert("RGB")).unsqueeze(0).to(DEVICE)
+            img = Image.open(image_path).convert("RGB")
+            tensor = self.transform(img).unsqueeze(0).to(DEVICE)
 
             with torch.no_grad():
-                image_features = self.model.encode_image(image)
-                image_features /= image_features.norm(dim=-1, keepdim=True)
+                output = self.model(tensor).softmax(dim=-1).cpu()
 
-                # Calculate similarities
-                nsfw_sim = (image_features @ self.nsfw_features.T).mean().item()
-                safe_sim = (image_features @ self.safe_features.T).mean().item()
+            nsfw_score = output[0, self.nsfw_idx].item()
 
-            # Normalize to 0-1 score
-            nsfw_score = (nsfw_sim - safe_sim + 1) / 2
-            nsfw_score = max(0, min(1, nsfw_score))
-
-            if nsfw_score >= 0.6:
+            if nsfw_score >= 0.50:
                 result = DetectionResult.NSFW
-            elif nsfw_score >= 0.4:
+            elif nsfw_score >= 0.35:
                 result = DetectionResult.UNCERTAIN
             else:
                 result = DetectionResult.SAFE
 
             return ModelResult(
-                model_name="CLIP",
+                model_name="Marqo",
                 result=result,
                 confidence=nsfw_score,
-                details={'nsfw_similarity': nsfw_sim, 'safe_similarity': safe_sim}
+                details={'nsfw_probability': nsfw_score, 'labels': self.labels}
             )
         except Exception as e:
-            return ModelResult("CLIP", DetectionResult.UNCERTAIN, 0.0, {'error': str(e)})
+            return ModelResult("Marqo", DetectionResult.UNCERTAIN, 0.0, {'error': str(e)})
 
 
-class TransformersNSFWDetector:
-    """Layer 3: HuggingFace Transformers content classifier."""
+class ShieldGemmaDetector:
+    """Layer 3: Google ShieldGemma 2 (4B) purpose-built safety classifier."""
 
     def __init__(self):
-        print("  Loading Transformers Classifier...")
-        from transformers import pipeline
+        print("  Loading ShieldGemma 2 (4B) safety classifier...")
+        from transformers import AutoProcessor, ShieldGemma2ForImageClassification
 
-        # Use a well-known NSFW classifier
-        self.classifier = pipeline(
-            "image-classification",
-            model="Falconsai/nsfw_image_detection",
-            device=0 if DEVICE == "cuda" else -1
+        self.model = ShieldGemma2ForImageClassification.from_pretrained(
+            "google/shieldgemma-2-4b-it",
+            device_map="auto",
+            torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32
         )
+        self.processor = AutoProcessor.from_pretrained("google/shieldgemma-2-4b-it")
 
     def detect(self, image_path: str) -> ModelResult:
         try:
-            results = self.classifier(image_path)
+            from PIL import Image
 
-            nsfw_score = 0.0
-            for r in results:
-                if r['label'].lower() == 'nsfw':
-                    nsfw_score = r['score']
-                    break
+            img = Image.open(image_path).convert("RGB")
+            inputs = self.processor(
+                images=[img], return_tensors="pt"
+            ).to(self.model.device)
 
-            if nsfw_score >= 0.7:
+            with torch.no_grad():
+                output = self.model(**inputs)
+
+            # ShieldGemma 2 outputs probabilities for safety policies:
+            # [sexually_explicit, violence_and_gore, dangerous_content]
+            sexually_explicit_score = output.probabilities[0].item()
+
+            if sexually_explicit_score >= 0.50:
                 result = DetectionResult.NSFW
-            elif nsfw_score >= 0.4:
+            elif sexually_explicit_score >= 0.30:
                 result = DetectionResult.UNCERTAIN
             else:
                 result = DetectionResult.SAFE
 
             return ModelResult(
-                model_name="Transformers",
+                model_name="ShieldGemma",
                 result=result,
-                confidence=nsfw_score,
-                details={'raw_results': results}
+                confidence=sexually_explicit_score,
+                details={'sexually_explicit': sexually_explicit_score}
             )
         except Exception as e:
-            return ModelResult("Transformers", DetectionResult.UNCERTAIN, 0.0, {'error': str(e)})
+            return ModelResult("ShieldGemma", DetectionResult.UNCERTAIN, 0.0, {'error': str(e)})
 
 
 class MultiModelDetector:
     """Combines multiple models with consensus voting."""
 
-    def __init__(self, use_nudenet=True, use_clip=True, use_transformers=True):
+    def __init__(self, use_nudenet=True, use_marqo=True, use_shieldgemma=True):
         print("\nInitializing Multi-Model Content Detection Pipeline...")
         print(f"Device: {DEVICE}")
 
@@ -241,10 +226,10 @@ class MultiModelDetector:
 
         if use_nudenet:
             self.models.append(('nudenet', NudeNetDetector()))
-        if use_clip:
-            self.models.append(('clip', CLIPDetector()))
-        if use_transformers:
-            self.models.append(('transformers', TransformersNSFWDetector()))
+        if use_marqo:
+            self.models.append(('marqo', MarqoDetector()))
+        if use_shieldgemma:
+            self.models.append(('shieldgemma', ShieldGemmaDetector()))
 
         print(f"Loaded {len(self.models)} detection models\n")
 
@@ -270,19 +255,25 @@ class MultiModelDetector:
         total_models = len(results)
 
         # Weighted average confidence
-        weights = {'NudeNet': 1.2, 'CLIP': 1.0, 'Transformers': 1.0}
+        # ShieldGemma weighted highest (purpose-built safety model)
+        weights = {'NudeNet': 1.2, 'Marqo': 1.0, 'ShieldGemma': 1.3}
         weighted_conf = sum(r.confidence * weights.get(r.model_name, 1.0) for r in results)
         weighted_conf /= sum(weights.get(r.model_name, 1.0) for r in results)
 
         if consensus_mode == "any":
-            is_nsfw = nsfw_votes > 0 or (uncertain_votes > 0 and weighted_conf > 0.5)
+            is_nsfw = nsfw_votes > 0 or (uncertain_votes >= 2 and weighted_conf > 0.35)
         elif consensus_mode == "majority":
             is_nsfw = nsfw_votes > total_models / 2
         elif consensus_mode == "all":
             is_nsfw = nsfw_votes == total_models
-        else:  # weighted
-            # Flagged if weighted confidence > 0.5 AND at least one model flagged it
-            is_nsfw = weighted_conf > 0.5 and (nsfw_votes > 0 or uncertain_votes >= 2)
+        else:  # weighted (default)
+            # Flag if 2+ models agree, or one is very confident + another is warm
+            is_nsfw = (
+                nsfw_votes >= 2 or
+                (nsfw_votes >= 1 and uncertain_votes >= 1) or
+                (nsfw_votes >= 1 and weighted_conf > 0.45) or
+                weighted_conf > 0.55
+            )
 
         return ConsensusResult(
             is_nsfw=is_nsfw,
@@ -558,10 +549,10 @@ Examples:
                         help='Progress tracking file')
     parser.add_argument('--no-nudenet', action='store_true',
                         help='Disable NudeNet model')
-    parser.add_argument('--no-clip', action='store_true',
-                        help='Disable CLIP model')
-    parser.add_argument('--no-transformers', action='store_true',
-                        help='Disable Transformers model')
+    parser.add_argument('--no-marqo', action='store_true',
+                        help='Disable Marqo NSFW detector')
+    parser.add_argument('--no-shieldgemma', action='store_true',
+                        help='Disable ShieldGemma 2 safety classifier')
     parser.add_argument('--batch-size', type=int, default=1,
                         help='Batch size for processing (default: 1)')
 
@@ -580,8 +571,8 @@ Examples:
     # Initialize multi-model detector
     detector = MultiModelDetector(
         use_nudenet=not args.no_nudenet,
-        use_clip=not args.no_clip,
-        use_transformers=not args.no_transformers
+        use_marqo=not args.no_marqo,
+        use_shieldgemma=not args.no_shieldgemma
     )
 
     video_processor = VideoProcessor(detector)

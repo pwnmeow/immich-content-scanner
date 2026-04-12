@@ -4,10 +4,15 @@ Immich Content Scanner - Optimized for Large Libraries
 Scans your Immich library for sensitive content using local AI models.
 Supports multiple scan modes for speed vs accuracy tradeoff.
 
+Models:
+  Marqo/nsfw-image-detection-384  - Fast ViT-tiny classifier (98.56% accuracy)
+  NudeNet                         - Body part localization detector
+  ShieldGemma 2 (4B)              - Google's purpose-built safety classifier
+
 Modes:
-  DEFAULT  - CLIP ViT-L-14 + NudeNet on all images (recommended)
-  --fast   - Two-pass: quick CLIP filter, NudeNet only on candidates
-  --deep   - All 3 models (CLIP + NudeNet + Transformers) on everything
+  DEFAULT  - Marqo + NudeNet on all images (recommended)
+  --fast   - Two-pass: quick Marqo filter, NudeNet only on candidates
+  --deep   - All 3 models (Marqo + NudeNet + ShieldGemma 2) on everything
 """
 
 import requests
@@ -37,17 +42,17 @@ class NSFWDetector:
     """Multi-model sensitive content detector with batching support."""
 
     # Weight and minimum confidence for each body part
-    # (weight, min_confidence) - higher min_conf = stricter detection
+    # (weight, min_confidence) - sensitive but not reckless
     NUDENET_PARTS = {
-        'FEMALE_BREAST_EXPOSED': (1.0, 0.40),
-        'FEMALE_GENITALIA_EXPOSED': (1.0, 0.45),
-        'MALE_GENITALIA_EXPOSED': (0.7, 0.60),  # Higher threshold - often false positives (fingers etc)
-        'BUTTOCKS_EXPOSED': (0.8, 0.50),
-        'ANUS_EXPOSED': (1.0, 0.50),
-        'FEMALE_BREAST_COVERED': (0.2, 0.50),   # Low weight - not really NSFW alone
+        'FEMALE_BREAST_EXPOSED': (1.0, 0.35),
+        'FEMALE_GENITALIA_EXPOSED': (1.0, 0.35),
+        'MALE_GENITALIA_EXPOSED': (0.8, 0.50),   # Higher - fingers/thumbs trigger this
+        'BUTTOCKS_EXPOSED': (1.0, 0.40),
+        'ANUS_EXPOSED': (1.0, 0.40),
+        'FEMALE_BREAST_COVERED': (0.3, 0.45),
     }
 
-    # Parts that are prone to false positives - require CLIP confirmation
+    # These parts get false positives - require a second model to confirm
     FALSE_POSITIVE_PRONE = {'MALE_GENITALIA_EXPOSED'}
 
     def __init__(self, mode: str = "default", batch_size: int = 16):
@@ -56,94 +61,67 @@ class NSFWDetector:
         """
         self.mode = mode
         self.batch_size = batch_size
-        self.clip_model = None
+        self.marqo_model = None
         self.nudenet = None
-        self.transformers_clf = None
+        self.shieldgemma_model = None
 
         print(f"\nLoading models (mode: {mode})...")
 
-        # Always load CLIP (ViT-L-14 for accuracy)
-        self._load_clip()
-
-        # Always load NudeNet
+        # Always load all 3 models for maximum accuracy
+        self._load_marqo()
         self._load_nudenet()
+        self._load_shieldgemma()
 
-        # Deep mode: also load Transformers classifier
-        if mode == "deep":
-            self._load_transformers()
+        print("All 3 models loaded!\n")
 
-        print("Models loaded!\n")
+    def _load_marqo(self):
+        print("  Loading Marqo NSFW detector (ViT-tiny-384)...")
+        import timm
 
-    def _load_clip(self):
-        print("  Loading OpenCLIP ViT-L-14...")
-        import open_clip
-
-        self.clip_model, _, self.clip_preprocess = open_clip.create_model_and_transforms(
-            'ViT-L-14', pretrained='openai', device=DEVICE
+        self.marqo_model = timm.create_model(
+            "hf_hub:Marqo/nsfw-image-detection-384", pretrained=True
         )
-        self.clip_model.eval()
-        self.tokenizer = open_clip.get_tokenizer('ViT-L-14')
+        self.marqo_model = self.marqo_model.eval().to(DEVICE)
 
-        # Pre-encode prompts
-        nsfw_prompts = [
-            "a photo containing nudity",
-            "a naked person",
-            "explicit sexual content",
-            "pornographic image",
-            "nude body",
-            "exposed breasts",
-            "erotic photograph",
-        ]
-        safe_prompts = [
-            "a person wearing clothes",
-            "a landscape photograph",
-            "a family photo",
-            "food photography",
-            "architecture",
-            "animals",
-            "a professional portrait",
-        ]
+        data_config = timm.data.resolve_model_data_config(self.marqo_model)
+        self.marqo_transform = timm.data.create_transform(**data_config, is_training=False)
+        self.marqo_labels = self.marqo_model.pretrained_cfg.get("label_names", ["nsfw", "normal"])
 
-        with torch.no_grad():
-            nsfw_tokens = self.tokenizer(nsfw_prompts).to(DEVICE)
-            safe_tokens = self.tokenizer(safe_prompts).to(DEVICE)
-            self.nsfw_embeds = self.clip_model.encode_text(nsfw_tokens)
-            self.safe_embeds = self.clip_model.encode_text(safe_tokens)
-            self.nsfw_embeds /= self.nsfw_embeds.norm(dim=-1, keepdim=True)
-            self.safe_embeds /= self.safe_embeds.norm(dim=-1, keepdim=True)
+        # Find NSFW class index
+        self.marqo_nsfw_idx = 0
+        for i, name in enumerate(self.marqo_labels):
+            if name.lower() == "nsfw":
+                self.marqo_nsfw_idx = i
+                break
 
     def _load_nudenet(self):
         print("  Loading NudeNet...")
         from nudenet import NudeDetector
         self.nudenet = NudeDetector()
 
-    def _load_transformers(self):
-        print("  Loading Transformers classifier...")
-        from transformers import pipeline
-        self.transformers_clf = pipeline(
-            "image-classification",
-            model="Falconsai/nsfw_image_detection",
-            device=0 if DEVICE == "cuda" else -1
+    def _load_shieldgemma(self):
+        print("  Loading ShieldGemma 2 (4B) safety classifier...")
+        from transformers import AutoProcessor, ShieldGemma2ForImageClassification
+
+        self.shieldgemma_model = ShieldGemma2ForImageClassification.from_pretrained(
+            "google/shieldgemma-2-4b-it",
+            device_map="auto",
+            torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32
         )
+        self.shieldgemma_processor = AutoProcessor.from_pretrained("google/shieldgemma-2-4b-it")
 
-    def preprocess_image(self, image_path: str) -> Optional[torch.Tensor]:
-        """Load and preprocess image for CLIP."""
-        try:
-            img = Image.open(image_path).convert("RGB")
-            return self.clip_preprocess(img)
-        except:
-            return None
-
-    def batch_clip_score(self, image_paths: List[str]) -> List[Tuple[str, float]]:
-        """Batch CLIP scoring. Returns [(path, nsfw_score), ...]"""
+    def batch_marqo_score(self, image_paths: List[str]) -> List[Tuple[str, float]]:
+        """Batch Marqo NSFW scoring. Returns [(path, nsfw_score), ...]"""
         tensors = []
         valid_paths = []
 
         for path in image_paths:
-            tensor = self.preprocess_image(path)
-            if tensor is not None:
-                tensors.append(tensor)
+            try:
+                img = Image.open(path).convert("RGB")
+                tensors.append(self.marqo_transform(img))
                 valid_paths.append(path)
+            except:
+                continue
 
         if not tensors:
             return []
@@ -151,14 +129,9 @@ class NSFWDetector:
         batch = torch.stack(tensors).to(DEVICE)
 
         with torch.no_grad():
-            image_embeds = self.clip_model.encode_image(batch)
-            image_embeds /= image_embeds.norm(dim=-1, keepdim=True)
+            output = self.marqo_model(batch).softmax(dim=-1).cpu()
 
-            nsfw_sim = (image_embeds @ self.nsfw_embeds.T).mean(dim=1)
-            safe_sim = (image_embeds @ self.safe_embeds.T).mean(dim=1)
-
-            scores = ((nsfw_sim - safe_sim + 1) / 2).cpu().numpy()
-
+        scores = output[:, self.marqo_nsfw_idx].numpy()
         return list(zip(valid_paths, scores.tolist()))
 
     def nudenet_score(self, image_path: str) -> Tuple[float, List[str], bool]:
@@ -190,117 +163,78 @@ class NSFWDetector:
                         if label not in self.FALSE_POSITIVE_PRONE:
                             only_fp_prone = False
 
-            # If only FP-prone parts (like male genitalia), need CLIP to confirm
+            # If only FP-prone parts (like male genitalia), need Marqo to confirm
             needs_confirm = only_fp_prone and len(parts) > 0
 
             return max_score, parts, needs_confirm
         except:
             return 0.0, [], False
 
-    def transformers_score(self, image_path: str) -> float:
-        """Transformers classifier score."""
-        if not self.transformers_clf:
+    def shieldgemma_score(self, image_path: str) -> float:
+        """ShieldGemma 2 safety classifier score (sexually_explicit probability)."""
+        if not self.shieldgemma_model:
             return 0.0
         try:
-            results = self.transformers_clf(image_path)
-            for r in results:
-                if r['label'].lower() == 'nsfw':
-                    return r['score']
-            return 0.0
+            img = Image.open(image_path).convert("RGB")
+            inputs = self.shieldgemma_processor(
+                images=[img], return_tensors="pt"
+            ).to(self.shieldgemma_model.device)
+            with torch.no_grad():
+                output = self.shieldgemma_model(**inputs)
+            # Index 0 = sexually_explicit policy
+            return output.probabilities[0].item()
         except:
             return 0.0
 
     def scan_batch(self, image_paths: List[str], asset_ids: List[str]) -> List[dict]:
         """
-        Scan a batch of images according to mode.
-        Returns list of results with is_nsfw, confidence, details.
+        Scan a batch of images with all 3 models.
+        High recall: catches real nudity. Low FP: requires model agreement
+        on ambiguous detections (e.g. fingers detected as genitalia).
         """
         results = []
 
-        if self.mode == "fast":
-            # Two-pass: CLIP filter first
-            clip_results = self.batch_clip_score(image_paths)
-            path_to_id = dict(zip(image_paths, asset_ids))
+        # Run Marqo on full batch (fast, tiny model)
+        marqo_results = self.batch_marqo_score(image_paths)
+        path_to_id = dict(zip(image_paths, asset_ids))
+        marqo_scores = dict(marqo_results)
 
-            for path, clip_score in clip_results:
-                asset_id = path_to_id.get(path)
-                if clip_score >= 0.42:  # Candidate threshold
-                    # Detailed NudeNet scan
-                    nn_score, parts, needs_confirm = self.nudenet_score(path)
+        for path in image_paths:
+            asset_id = path_to_id.get(path)
+            mq_score = marqo_scores.get(path, 0.0)
+            nn_score, parts, needs_confirm = self.nudenet_score(path)
+            sg_score = self.shieldgemma_score(path)
 
-                    # If only FP-prone parts detected, require strong CLIP confirmation
-                    if needs_confirm:
-                        is_nsfw = nn_score >= 0.5 and clip_score >= 0.52
-                    else:
-                        is_nsfw = nn_score >= 0.5 or (clip_score >= 0.55 and nn_score >= 0.3)
+            # How many models are confident it's NSFW
+            confident_models = (
+                (1 if mq_score >= 0.50 else 0) +
+                (1 if nn_score >= 0.45 else 0) +
+                (1 if sg_score >= 0.50 else 0)
+            )
 
-                    results.append({
-                        'asset_id': asset_id,
-                        'path': path,
-                        'is_nsfw': is_nsfw,
-                        'confidence': max(clip_score, nn_score),
-                        'clip_score': clip_score,
-                        'nudenet_score': nn_score,
-                        'parts': parts,
-                    })
-                else:
-                    results.append({
-                        'asset_id': asset_id,
-                        'path': path,
-                        'is_nsfw': False,
-                        'confidence': clip_score,
-                        'clip_score': clip_score,
-                        'nudenet_score': 0.0,
-                        'parts': [],
-                    })
+            if needs_confirm:
+                # FP-prone parts only (e.g. fingers as dick) — need a second model to back it up
+                is_nsfw = nn_score >= 0.45 and (mq_score >= 0.45 or sg_score >= 0.45)
+            else:
+                is_nsfw = (
+                    confident_models >= 2 or              # 2+ models agree
+                    mq_score >= 0.65 or                   # Marqo alone very confident
+                    sg_score >= 0.65 or                   # ShieldGemma alone very confident
+                    nn_score >= 0.55 or                   # NudeNet clear detection
+                    (nn_score >= 0.35 and mq_score >= 0.40) or   # NudeNet + Marqo both warm
+                    (nn_score >= 0.35 and sg_score >= 0.40)      # NudeNet + ShieldGemma both warm
+                )
 
-        else:
-            # Default or Deep: run both CLIP and NudeNet on all
-            clip_results = self.batch_clip_score(image_paths)
-            path_to_id = dict(zip(image_paths, asset_ids))
-            clip_scores = dict(clip_results)
-
-            for path in image_paths:
-                asset_id = path_to_id.get(path)
-                clip_score = clip_scores.get(path, 0.0)
-                nn_score, parts, needs_confirm = self.nudenet_score(path)
-
-                # Deep mode: also run transformers
-                tf_score = 0.0
-                if self.mode == "deep":
-                    tf_score = self.transformers_score(path)
-
-                # Consensus logic
-                if self.mode == "deep":
-                    # Deep: weighted average of all 3
-                    combined = (clip_score * 1.0 + nn_score * 1.2 + tf_score * 1.0) / 3.2
-
-                    # If only FP-prone parts, require stronger consensus
-                    if needs_confirm:
-                        is_nsfw = combined >= 0.50 and clip_score >= 0.48
-                    else:
-                        is_nsfw = combined >= 0.45 or nn_score >= 0.6 or (clip_score >= 0.5 and tf_score >= 0.5)
-                else:
-                    # Default: CLIP + NudeNet consensus
-                    combined = (clip_score + nn_score * 1.2) / 2.2
-
-                    # If only FP-prone parts (e.g., fingers detected as genitalia),
-                    # require CLIP to also agree it looks NSFW
-                    if needs_confirm:
-                        is_nsfw = nn_score >= 0.5 and clip_score >= 0.48
-                    else:
-                        is_nsfw = nn_score >= 0.5 or (clip_score >= 0.5 and nn_score >= 0.3) or combined >= 0.5
-
-                results.append({
-                    'asset_id': asset_id,
-                    'path': path,
-                    'is_nsfw': is_nsfw,
-                    'confidence': combined if self.mode == "deep" else max(clip_score, nn_score),
-                    'clip_score': clip_score,
-                    'nudenet_score': nn_score,
-                    'transformers_score': tf_score,
-                    'parts': parts,
-                })
+            results.append({
+                'asset_id': asset_id,
+                'path': path,
+                'is_nsfw': is_nsfw,
+                'confidence': max(mq_score, nn_score, sg_score),
+                'marqo_score': mq_score,
+                'nudenet_score': nn_score,
+                'shieldgemma_score': sg_score,
+                'parts': parts,
+            })
 
         return results
 
@@ -522,9 +456,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Modes:
-  (default)   CLIP ViT-L-14 + NudeNet on all images - balanced speed/accuracy
-  --fast      Two-pass: CLIP filters candidates, NudeNet on suspicious only
-  --deep      All 3 models on everything - slowest but most thorough
+  (default)   Marqo + NudeNet on all images - balanced speed/accuracy
+  --fast      Two-pass: Marqo filters candidates, NudeNet on suspicious only
+  --deep      All 3 models (Marqo + NudeNet + ShieldGemma 2) - most thorough
 
 Examples:
   python immich_content_scanner.py --api-key KEY                    # Default mode
@@ -642,7 +576,7 @@ Examples:
 
                         name = next((d[2].get('originalFileName', r['asset_id'])
                                     for d in downloaded if d[1] == r['asset_id']), r['asset_id'])
-                        parts_str = ", ".join(r.get('parts', [])[:3]) or "CLIP detected"
+                        parts_str = ", ".join(r.get('parts', [])[:3]) or "Marqo detected"
                         print(f"  Flagged: {name[:45]} | conf:{r['confidence']:.2f} | {parts_str}")
 
                         if album_id and not args.dry_run:

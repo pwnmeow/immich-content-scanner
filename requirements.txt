@@ -8,8 +8,9 @@ torchvision>=0.15.0
 
 # Detection Models
 nudenet>=3.0.0
-git+https://github.com/openai/CLIP.git
-transformers>=4.30.0
+timm>=0.9.0
+transformers>=4.48.0
+accelerate>=0.20.0
 
 # Video processing
 opencv-python>=4.7.0
