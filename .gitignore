@@ -9,6 +9,9 @@ nsfw_scan_progress.json
 # Claude Code
 .claude/
 
+# Model weights
+models/
+
 # Python
 __pycache__/
 *.py[cod]

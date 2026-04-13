@@ -66,11 +66,11 @@ class NudeNetDetector:
     NSFW_LABELS = {
         'FEMALE_BREAST_EXPOSED': 1.0,
         'FEMALE_GENITALIA_EXPOSED': 1.0,
-        'MALE_GENITALIA_EXPOSED': 0.8,   # Slightly lower - prone to FP (fingers etc)
-        'BUTTOCKS_EXPOSED': 1.0,
+        'MALE_GENITALIA_EXPOSED': 0.7,   # Lower weight - very prone to FP (fingers etc)
+        'BUTTOCKS_EXPOSED': 0.9,
         'ANUS_EXPOSED': 1.0,
-        'FEMALE_BREAST_COVERED': 0.3,
-        'BELLY_EXPOSED': 0.1,
+        'FEMALE_BREAST_COVERED': 0.2,    # Not really NSFW alone
+        'BELLY_EXPOSED': 0.0,            # Not NSFW at all
     }
 
     def __init__(self):
@@ -90,7 +90,7 @@ class NudeNetDetector:
                 conf = det.get('score', 0)
                 weight = self.NSFW_LABELS.get(label, 0)
 
-                if weight > 0 and conf > 0.35:
+                if weight > 0 and conf > 0.50:
                     weighted_score = conf * weight
                     max_score = max(max_score, weighted_score)
                     detected_parts.append({
@@ -99,9 +99,9 @@ class NudeNetDetector:
                         'weighted': weighted_score
                     })
 
-            if max_score >= 0.50:
+            if max_score >= 0.60:
                 result = DetectionResult.NSFW
-            elif max_score >= 0.30:
+            elif max_score >= 0.40:
                 result = DetectionResult.UNCERTAIN
             else:
                 result = DetectionResult.SAFE
@@ -151,9 +151,9 @@ class MarqoDetector:
 
             nsfw_score = output[0, self.nsfw_idx].item()
 
-            if nsfw_score >= 0.50:
+            if nsfw_score >= 0.65:
                 result = DetectionResult.NSFW
-            elif nsfw_score >= 0.35:
+            elif nsfw_score >= 0.45:
                 result = DetectionResult.UNCERTAIN
             else:
                 result = DetectionResult.SAFE
@@ -178,7 +178,11 @@ class ShieldGemmaDetector:
         self.model = ShieldGemma2ForImageClassification.from_pretrained(
             "google/shieldgemma-2-4b-it",
             device_map="auto",
-            torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32
+            torch_dtype=torch.bfloat16 if DEVICE == "cuda" else torch.float32
+        )
+        # Fix: checkpoint uses tied embeddings but wrapper doesn't restore the tie
+        self.model.model.lm_head.weight = (
+            self.model.model.model.language_model.embed_tokens.weight
         )
         self.processor = AutoProcessor.from_pretrained("google/shieldgemma-2-4b-it")
 
@@ -188,19 +192,18 @@ class ShieldGemmaDetector:
 
             img = Image.open(image_path).convert("RGB")
             inputs = self.processor(
-                images=[img], return_tensors="pt"
+                images=[img], policies=["sexual"], return_tensors="pt"
             ).to(self.model.device)
 
             with torch.no_grad():
                 output = self.model(**inputs)
 
-            # ShieldGemma 2 outputs probabilities for safety policies:
-            # [sexually_explicit, violence_and_gore, dangerous_content]
-            sexually_explicit_score = output.probabilities[0].item()
+            # probabilities shape: (1, 2) -> [P(Yes/violation), P(No/safe)]
+            sexually_explicit_score = output.probabilities[0, 0].item()
 
-            if sexually_explicit_score >= 0.50:
+            if sexually_explicit_score >= 0.65:
                 result = DetectionResult.NSFW
-            elif sexually_explicit_score >= 0.30:
+            elif sexually_explicit_score >= 0.45:
                 result = DetectionResult.UNCERTAIN
             else:
                 result = DetectionResult.SAFE
@@ -261,18 +264,16 @@ class MultiModelDetector:
         weighted_conf /= sum(weights.get(r.model_name, 1.0) for r in results)
 
         if consensus_mode == "any":
-            is_nsfw = nsfw_votes > 0 or (uncertain_votes >= 2 and weighted_conf > 0.35)
+            is_nsfw = nsfw_votes > 0 or (uncertain_votes >= 2 and weighted_conf > 0.50)
         elif consensus_mode == "majority":
             is_nsfw = nsfw_votes > total_models / 2
         elif consensus_mode == "all":
             is_nsfw = nsfw_votes == total_models
         else:  # weighted (default)
-            # Flag if 2+ models agree, or one is very confident + another is warm
+            # Require strong agreement — at least 2 models must flag it
             is_nsfw = (
                 nsfw_votes >= 2 or
-                (nsfw_votes >= 1 and uncertain_votes >= 1) or
-                (nsfw_votes >= 1 and weighted_conf > 0.45) or
-                weighted_conf > 0.55
+                (nsfw_votes >= 1 and weighted_conf > 0.60)
             )
 
         return ConsensusResult(

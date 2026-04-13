@@ -42,14 +42,14 @@ class NSFWDetector:
     """Multi-model sensitive content detector with batching support."""
 
     # Weight and minimum confidence for each body part
-    # (weight, min_confidence) - sensitive but not reckless
+    # (weight, min_confidence) - tuned to reduce false positives
     NUDENET_PARTS = {
-        'FEMALE_BREAST_EXPOSED': (1.0, 0.35),
-        'FEMALE_GENITALIA_EXPOSED': (1.0, 0.35),
-        'MALE_GENITALIA_EXPOSED': (0.8, 0.50),   # Higher - fingers/thumbs trigger this
-        'BUTTOCKS_EXPOSED': (1.0, 0.40),
-        'ANUS_EXPOSED': (1.0, 0.40),
-        'FEMALE_BREAST_COVERED': (0.3, 0.45),
+        'FEMALE_BREAST_EXPOSED': (1.0, 0.50),
+        'FEMALE_GENITALIA_EXPOSED': (1.0, 0.50),
+        'MALE_GENITALIA_EXPOSED': (0.7, 0.60),   # High - fingers/thumbs trigger this constantly
+        'BUTTOCKS_EXPOSED': (0.9, 0.55),
+        'ANUS_EXPOSED': (1.0, 0.50),
+        'FEMALE_BREAST_COVERED': (0.2, 0.60),    # Very low weight - not NSFW alone
     }
 
     # These parts get false positives - require a second model to confirm
@@ -95,9 +95,14 @@ class NSFWDetector:
                 break
 
     def _load_nudenet(self):
-        print("  Loading NudeNet...")
         from nudenet import NudeDetector
-        self.nudenet = NudeDetector()
+        model_640 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "640m.onnx")
+        if os.path.exists(model_640):
+            print("  Loading NudeNet (YOLOv8-medium 640x640)...")
+            self.nudenet = NudeDetector(model_path=model_640, inference_resolution=640)
+        else:
+            print("  Loading NudeNet (YOLOv8-nano 320x320)...")
+            self.nudenet = NudeDetector()
 
     def _load_shieldgemma(self):
         print("  Loading ShieldGemma 2 (4B) safety classifier...")
@@ -106,7 +111,13 @@ class NSFWDetector:
         self.shieldgemma_model = ShieldGemma2ForImageClassification.from_pretrained(
             "google/shieldgemma-2-4b-it",
             device_map="auto",
-            torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32
+            torch_dtype=torch.bfloat16 if DEVICE == "cuda" else torch.float32
+        )
+        # Fix: checkpoint uses tied embeddings (tie_word_embeddings=True) but the
+        # wrapper class doesn't restore the tie, leaving lm_head randomly initialized.
+        # Manually tie lm_head to embed_tokens so Yes/No logits are computed correctly.
+        self.shieldgemma_model.model.lm_head.weight = (
+            self.shieldgemma_model.model.model.language_model.embed_tokens.weight
         )
         self.shieldgemma_processor = AutoProcessor.from_pretrained("google/shieldgemma-2-4b-it")
 
@@ -171,26 +182,37 @@ class NSFWDetector:
             return 0.0, [], False
 
     def shieldgemma_score(self, image_path: str) -> float:
-        """ShieldGemma 2 safety classifier score (sexually_explicit probability)."""
+        """ShieldGemma 2 safety classifier score (sexually_explicit violation probability)."""
         if not self.shieldgemma_model:
             return 0.0
         try:
             img = Image.open(image_path).convert("RGB")
+            # Only query the "sexual" policy for focused scoring.
+            # Without policies= it returns all 3 (dangerous, sexual, violence)
+            # and index 0 would be "dangerous", NOT "sexual".
             inputs = self.shieldgemma_processor(
-                images=[img], return_tensors="pt"
+                images=[img], policies=["sexual"], return_tensors="pt"
             ).to(self.shieldgemma_model.device)
             with torch.no_grad():
                 output = self.shieldgemma_model(**inputs)
-            # Index 0 = sexually_explicit policy
-            return output.probabilities[0].item()
+            # probabilities shape: (1, 2) -> [P(Yes/violation), P(No/safe)]
+            return output.probabilities[0, 0].item()
         except:
             return 0.0
+
+    # High-confidence NudeNet parts that are strong NSFW signals on their own
+    HIGH_WEIGHT_PARTS = {
+        'FEMALE_BREAST_EXPOSED', 'FEMALE_GENITALIA_EXPOSED',
+        'ANUS_EXPOSED', 'MALE_GENITALIA_EXPOSED',
+    }
 
     def scan_batch(self, image_paths: List[str], asset_ids: List[str]) -> List[dict]:
         """
         Scan a batch of images with all 3 models.
         High recall: catches real nudity. Low FP: requires model agreement
         on ambiguous detections (e.g. fingers detected as genitalia).
+        ShieldGemma veto: if the VLM strongly says safe, override simpler
+        models to reduce FP on art/beach/baby photos.
         """
         results = []
 
@@ -205,24 +227,36 @@ class NSFWDetector:
             nn_score, parts, needs_confirm = self.nudenet_score(path)
             sg_score = self.shieldgemma_score(path)
 
+            # Check if NudeNet found high-weight explicit parts
+            detected_labels = {p.split(':')[0] for p in parts}
+            has_explicit_parts = bool(detected_labels & (self.HIGH_WEIGHT_PARTS - self.FALSE_POSITIVE_PRONE))
+
             # How many models are confident it's NSFW
             confident_models = (
-                (1 if mq_score >= 0.50 else 0) +
-                (1 if nn_score >= 0.45 else 0) +
-                (1 if sg_score >= 0.50 else 0)
+                (1 if mq_score >= 0.65 else 0) +
+                (1 if nn_score >= 0.55 else 0) +
+                (1 if sg_score >= 0.65 else 0)
             )
 
+            # ShieldGemma veto: if the VLM strongly says safe (<0.20) and no
+            # clear explicit body parts from NudeNet, it's likely a false positive
+            # (beach photo, art, baby, etc). Raise thresholds for simpler models.
+            shieldgemma_veto = sg_score < 0.20 and not has_explicit_parts
+
             if needs_confirm:
-                # FP-prone parts only (e.g. fingers as dick) — need a second model to back it up
-                is_nsfw = nn_score >= 0.45 and (mq_score >= 0.45 or sg_score >= 0.45)
+                # FP-prone parts only (e.g. fingers as dick) — need a second model to strongly agree
+                is_nsfw = nn_score >= 0.55 and (mq_score >= 0.60 or sg_score >= 0.60)
+            elif shieldgemma_veto:
+                # ShieldGemma strongly says safe — only flag if other models are very confident
+                is_nsfw = mq_score >= 0.90 or nn_score >= 0.80
             else:
                 is_nsfw = (
-                    confident_models >= 2 or              # 2+ models agree
-                    mq_score >= 0.65 or                   # Marqo alone very confident
-                    sg_score >= 0.65 or                   # ShieldGemma alone very confident
-                    nn_score >= 0.55 or                   # NudeNet clear detection
-                    (nn_score >= 0.35 and mq_score >= 0.40) or   # NudeNet + Marqo both warm
-                    (nn_score >= 0.35 and sg_score >= 0.40)      # NudeNet + ShieldGemma both warm
+                    confident_models >= 2 or              # 2+ models confidently agree
+                    mq_score >= 0.85 or                   # Marqo alone extremely confident
+                    sg_score >= 0.85 or                   # ShieldGemma alone extremely confident
+                    nn_score >= 0.70 or                   # NudeNet very clear detection
+                    (nn_score >= 0.50 and mq_score >= 0.55) or   # NudeNet + Marqo both solid
+                    (nn_score >= 0.50 and sg_score >= 0.55)      # NudeNet + ShieldGemma both solid
                 )
 
             results.append({
